@@ -343,6 +343,8 @@ static uint32* DecodeIconDib(const BYTE* pData, size_t nDataSize, int& nWidth, i
 
 CImageLoadThread::CImageLoadThread(void) : CWorkThread(true) {
 	m_pLastBitmap = NULL;
+	m_hLastBitmapBuffer = NULL;
+	m_pLastBitmapStream = NULL;
 }
 
 CImageLoadThread::~CImageLoadThread(void) {
@@ -577,6 +579,14 @@ void CImageLoadThread::DeleteCachedGDIBitmap() {
 		delete m_pLastBitmap;
 	}
 	m_pLastBitmap = NULL;
+	if (m_pLastBitmapStream != NULL) {
+		m_pLastBitmapStream->Release();
+		m_pLastBitmapStream = NULL;
+	}
+	if (m_hLastBitmapBuffer != NULL) {
+		::GlobalFree(m_hLastBitmapBuffer);
+		m_hLastBitmapBuffer = NULL;
+	}
 	m_sLastFileName.Empty();
 }
 
@@ -1255,17 +1265,66 @@ void CImageLoadThread::ProcessReadORARequest(CRequest * request) {
 	request->OutOfMemory = request->Image == NULL && bOutOfMemory;
 }
 
+// ImageBrowser: 原版用 Gdiplus::Bitmap(文件名) 让 GDI+ 自己开文件。GDI+ 内部不走 \\?\，
+// 超过 MAX_PATH 的路径直接打不开（GIF 与未知格式都走这条），所以改成自己读进内存再 FromStream。
+// 一致性：读到的字节完全相同，解码结果与原版一致，只是不再受路径长度限制。
+Gdiplus::Bitmap* CImageLoadThread::BitmapFromFileMemory(LPCTSTR sFileName, HGLOBAL& hBuffer, IStream*& pStream) {
+	hBuffer = NULL;
+	pStream = NULL;
+
+	HANDLE hFile = ::CreateFile(sFileName, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+	if (hFile == INVALID_HANDLE_VALUE) {
+		return NULL;
+	}
+	LARGE_INTEGER nSize;
+	Gdiplus::Bitmap* pBitmap = NULL;
+	if (::GetFileSizeEx(hFile, &nSize) && nSize.QuadPart > 0 && nSize.QuadPart <= 1024LL * 1024 * 1024) {
+		HGLOBAL hBuf = ::GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)nSize.QuadPart);
+		if (hBuf != NULL) {
+			void* pData = ::GlobalLock(hBuf);
+			DWORD nRead = 0;
+			BOOL bOk = pData != NULL && ::ReadFile(hFile, pData, (DWORD)nSize.QuadPart, &nRead, NULL) && nRead == (DWORD)nSize.QuadPart;
+			::GlobalUnlock(hBuf);
+			if (bOk) {
+				IStream* pStr = NULL;
+				if (::CreateStreamOnHGlobal(hBuf, FALSE, &pStr) == S_OK) {
+					pBitmap = Gdiplus::Bitmap::FromStream(pStr, CSettingsProvider::This().UseEmbeddedColorProfiles());
+					if (pBitmap != NULL && pBitmap->GetLastStatus() != Gdiplus::Ok) {
+						delete pBitmap;
+						pBitmap = NULL;
+					}
+					if (pBitmap != NULL) {
+						hBuffer = hBuf;   // 交给缓存，位图活着时数据要活着
+						pStream = pStr;
+					} else {
+						pStr->Release();
+					}
+				}
+			}
+			if (pBitmap == NULL) {
+				::GlobalFree(hBuf);   // 失败时本函数自己清
+			}
+		}
+	}
+	::CloseHandle(hFile);
+	return pBitmap;
+}
+
 void CImageLoadThread::ProcessReadGDIPlusRequest(CRequest * request) {
 	const wchar_t* sFileName;
 	sFileName = (const wchar_t*)request->FileName;
 
 	Gdiplus::Bitmap* pBitmap = NULL;
-	if (sFileName == m_sLastFileName) {
+	if (sFileName == m_sLastFileName && m_pLastBitmap != NULL) {
 		pBitmap = m_pLastBitmap;
 	} else {
 		DeleteCachedGDIBitmap();
-		m_pLastBitmap = pBitmap = new Gdiplus::Bitmap(sFileName, CSettingsProvider::This().UseEmbeddedColorProfiles());
+		m_pLastBitmap = pBitmap = BitmapFromFileMemory(sFileName, m_hLastBitmapBuffer, m_pLastBitmapStream);
 		m_sLastFileName = sFileName;
+		if (pBitmap == NULL) {
+			DeleteCachedGDIBitmap();
+			return;
+		}
 	}
 	bool isOutOfMemory, isAnimatedGIF;
 	request->Image = ConvertGDIPlusBitmapToJPEGImage(pBitmap, request->FrameIndex, NULL, 0, isOutOfMemory, isAnimatedGIF);

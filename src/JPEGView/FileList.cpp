@@ -313,20 +313,38 @@ bool CFileList::DriveHasRecycleBin(LPCTSTR filePath) {
 }
 
 bool CFileList::DeleteFile(LPCTSTR fileNameWithPath) const {
-	if (fileNameWithPath != NULL) {
-		// append a double null character
-		TCHAR fileName[MAX_PATH + 1];
-		_tcscpy(fileName, fileNameWithPath);
-		fileName[_tcslen(fileName) + 1] = 0;
+	if (fileNameWithPath == NULL) {
+		return false;
+	}
+	// ImageBrowser: 原版用 TCHAR fileName[MAX_PATH+1] + _tcscpy，超长路径会写穿栈缓冲。
+	// 现在按实际长度分配；SHFileOperation 不认 \\?\ 前缀，所以先从去前缀的路径试，
+	// 不行再试带前缀的，两条都失败就报失败——绝不改成永久删除。
+	CString sExtended(fileNameWithPath);
+	CString sCandidates[2];
+	sCandidates[0] = Helpers::StripExtendedPath(sExtended);
+	sCandidates[1] = sExtended;
+
+	for (int i = 0; i < 2; i++) {
+		if (i == 1 && sCandidates[1] == sCandidates[0]) {
+			break; // 本来就没有前缀，不必试第二遍
+		}
+		const CString& sTry = sCandidates[i];
+		int nLen = sTry.GetLength();
+		TCHAR* pFrom = new TCHAR[nLen + 2];
+		_tcscpy_s(pFrom, nLen + 2, sTry);
+		pFrom[nLen] = 0; // SHFileOperation 要双零结尾的列表
+		pFrom[nLen + 1] = 0;
 
 		SHFILEOPSTRUCT fileOp{ 0 };
 		fileOp.hwnd = NULL;
 		fileOp.wFunc = FO_DELETE;
-		fileOp.pFrom = fileName;
+		fileOp.pFrom = pFrom;
 		fileOp.pTo = NULL;
 		fileOp.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION;
 		fileOp.hNameMappings = NULL;
-		if (::SHFileOperation(&fileOp) == 0 && !fileOp.fAnyOperationsAborted) {
+		int nRet = ::SHFileOperation(&fileOp);
+		delete[] pFrom;
+		if (nRet == 0 && !fileOp.fAnyOperationsAborted) {
 			return true;
 		}
 	}

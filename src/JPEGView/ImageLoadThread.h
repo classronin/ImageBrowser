@@ -93,6 +93,8 @@ private:
 	static volatile int m_curHandle; // Request handle returned by AsyncLoad()
 
 	Gdiplus::Bitmap* m_pLastBitmap; // Last read GDI+ bitmap, cached to speed up GIF animations
+	HGLOBAL m_hLastBitmapBuffer; // ImageBrowser: 该位图的内存来源，必须活到 DeleteCachedGDIBitmap
+	IStream* m_pLastBitmapStream; // ImageBrowser: 同上（GDI+ FromStream 需要流在位图生命周期内有效）
 	CString m_sLastFileName; // Only for GDI+ files
 	CString m_sLastWebpFileName; // Only for animated WebP files
 	CString m_sLastPngFileName; // Only for animated PNG files
@@ -102,6 +104,8 @@ private:
 	virtual void ProcessRequest(CRequestBase& request);
 	virtual void AfterFinishProcess(CRequestBase& request);
 	void DeleteCachedGDIBitmap();
+	// ImageBrowser: 自己读文件再 FromStream（GDI+ 按文件名开不了 >MAX_PATH 的路径）
+	Gdiplus::Bitmap* BitmapFromFileMemory(LPCTSTR sFileName, HGLOBAL& hBuffer, IStream*& pStream);
 	void DeleteCachedWebpDecoder();
 	void DeleteCachedPngDecoder();
 	void DeleteCachedJxlDecoder();

@@ -143,6 +143,9 @@ private:
     void OpenPath(const std::wstring& path);
     void StepFile(int delta);
     void DeleteCurrentFile();
+    // 照 CMainDlg::ReloadImage（IDM_RELOAD → GotoImage(POS_Current, KEEP_PARAMETERS)）：
+    // 丢掉 provider 里这一张的缓存，按当前缩放/位移重新向磁盘要一遍。
+    void ReloadCurrent();
     std::wstring CurrentPath() const;
 
     // 载入
@@ -248,8 +251,17 @@ static CImageProcessingParams NeutralProcParams() {
 }
 
 std::wstring CImageBrowserApp::IniPath() const {
-    wchar_t exePath[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    // exe 可能放在很长的目录里：缓冲按需长大，别被 MAX_PATH 截断
+    std::wstring exePath;
+    DWORD need = 512;
+    for (;;) {
+        std::wstring buf(need, L'\0');
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+        if (n == 0) { exePath.clear(); break; }
+        if (n < buf.size()) { buf.resize(n); exePath = buf; break; }
+        need = n + 2;
+        if (need > 32767) { exePath.clear(); break; }
+    }
     std::wstring path(exePath);
     size_t slash = path.find_last_of(L"\\/");
     if (slash != std::wstring::npos) path.resize(slash + 1);
@@ -358,6 +370,33 @@ bool CImageBrowserApp::Create(HINSTANCE hInst, const std::wstring& startupFile) 
     return true;
 }
 
+// ImageBrowser: 命令行/拖放给的是未加 \\?\ 的路径。GetFullPathNameW 对超过 MAX_PATH 的
+// 输入会失败，所以缓冲按需要长大；再统一加扩展前缀，后面 CFileList/内核/CRT 全部走
+// \\?\ 路径，MAX_PATH 就限制不到它了。
+static std::wstring ToAbsoluteExtendedPath(const std::wstring& path) {
+    if (path.empty()) return std::wstring();
+    if (path.compare(0, 4, L"\\\\?\\") == 0) return path;
+
+    std::wstring full = path;
+    DWORD need = (DWORD)path.size() + 16;
+    for (;;) {
+        std::wstring buf(need, L'\0');
+        DWORD n = GetFullPathNameW(path.c_str(), (DWORD)buf.size(), buf.data(), nullptr);
+        if (n == 0) {
+            full = path;   // 已经绝对、只是超长时 GetFullPathNameW 会失败，直接用原串
+            break;
+        }
+        if (n < buf.size()) {
+            buf.resize(n);
+            full = buf;
+            break;
+        }
+        need = n + 2;
+        if (need > 32767) { full = path; break; }
+    }
+    return std::wstring(Helpers::MakeExtendedPath(CString(full.c_str())));
+}
+
 // 打开一个文件或目录（命令行参数、拖放共用）。和 IDM_MOVE_TO_RECYCLE_BIN 一样，
 // 先把自己手里的图交还给 provider，再清空请求、换掉 CFileList，避免旧请求继续写内存。
 void CImageBrowserApp::OpenPath(const std::wstring& path) {
@@ -372,10 +411,10 @@ void CImageBrowserApp::OpenPath(const std::wstring& path) {
         fileList_ = nullptr;
     }
 
-    wchar_t full[MAX_PATH] = {0};
-    if (!GetFullPathNameW(path.c_str(), MAX_PATH, full, nullptr)) return;
-    CString p(full);
-    DWORD attr = GetFileAttributesW(full);
+    std::wstring full = ToAbsoluteExtendedPath(path);
+    if (full.empty()) return;
+    CString p(full.c_str());
+    DWORD attr = GetFileAttributesW(full.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) p += _T("\\");
     // 字母序（FS_FileName）+ 升序，与“←→ 按字母序切图”一致
     fileList_ = new CFileList(p, *watcher_, Helpers::FS_FileName, true, true);
@@ -443,6 +482,13 @@ void CImageBrowserApp::ShowImage(CJPEGProvider::EReadAheadDirection dir, int fra
     image_ = loaded;
     if (old) provider_->NotifyNotUsed(old);   // 交由 provider 决定缓存还是释放
 
+    // 照 CMainDlg:GotoImage 里的 m_pDirectoryWatcher->SetCurrentFile()：监视器靠它比对
+    // 修改时间，才知道“现在显示的这一张在磁盘上被改了”（WM_DISPLAYED_FILE_CHANGED_ON_DISK）。
+    if (watcher_) {
+        LPCTSTR cur = fileList_->Current();
+        watcher_->SetCurrentFile(cur != nullptr ? cur : _T(""));
+    }
+
     if (image_ && image_->IsAnimation()) {
         // 绝对节拍：按上一帧的计划时刻递增，落后太多才重置，避免误差累积
         double frameSec = image_->FrameTimeMs() / 1000.0;
@@ -455,6 +501,14 @@ void CImageBrowserApp::ShowImage(CJPEGProvider::EReadAheadDirection dir, int fra
     }
     UpdateTitle();
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CImageBrowserApp::ReloadCurrent() {
+    if (!provider_ || !fileList_ || fileList_->Current() == nullptr) return;
+    CJPEGImage* old = image_;
+    image_ = nullptr;
+    if (old) provider_->ClearRequest(old);   // 关键：不清缓存的话 RequestImage 会原样返回旧图
+    ShowImage(CJPEGProvider::FORWARD, 0, false);   // newImage=false → 保留缩放与位移（KEEP_PARAMETERS）
 }
 
 void CImageBrowserApp::UpdateTitle() {
@@ -929,10 +983,14 @@ LRESULT CImageBrowserApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DROPFILES: {
-            // 从资源管理器拖进来的文件/文件夹：取第 1 个打开，其余忽略
+            // 从资源管理器拖进来的文件/文件夹：取第 1 个打开，其余忽略。
+            // 名字可能很长，所以先问长度再分配（DragQueryFileW 传 0 返回所需的字符数）。
             HDROP drop = (HDROP)wp;
-            wchar_t file[MAX_PATH] = {0};
-            if (DragQueryFileW(drop, 0, file, MAX_PATH) > 0) OpenPath(file);
+            UINT nLen = DragQueryFileW(drop, 0, nullptr, 0);
+            if (nLen > 0 && nLen < 32767) {
+                std::vector<wchar_t> file((size_t)nLen + 1, L'\0');
+                if (DragQueryFileW(drop, 0, file.data(), nLen + 1) == nLen) OpenPath(file.data());
+            }
             DragFinish(drop);
             return 0;
         }
@@ -1047,6 +1105,33 @@ LRESULT CImageBrowserApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (IsZoomed(hwnd)) cfgMaximized_ = 1;
             return 0;
 
+        // 照 CMainDlg::OnDisplayedFileChangedOnDisk：正在显示的这一张被外部改写 → 重载。
+        // 判定顺序也与上游一致（先看设置、再看图、再看能否读、最后才动）。
+        case WM_DISPLAYED_FILE_CHANGED_ON_DISK:
+            if (CSettingsProvider::This().ReloadWhenDisplayedImageChanged() && image_ != nullptr &&
+                fileList_ != nullptr && fileList_->CanOpenCurrentFileForReading()) {
+                ReloadCurrent();
+            }
+            return 0;
+
+        // 照 CMainDlg::OnActiveDirectoryFilelistChanged：目录里增/删文件 → 重读列表。
+        // 不重读的话，在资源管理器里删掉/改名后按 ←→ 会切到不存在的文件，画面上只剩底色。
+        case WM_ACTIVE_DIRECTORY_FILELIST_CHANGED: {
+            if (!CSettingsProvider::This().ReloadWhenDisplayedImageChanged() || fileList_ == nullptr) return 0;
+            std::wstring before = CurrentPath();
+            fileList_->Reload(nullptr, false);
+            std::wstring after = CurrentPath();
+            if (watcher_) watcher_->SetCurrentFile(after.empty() ? _T("") : after.c_str());
+            // CFileList::FindFile 找不到就从列表头开始，所以"当前图被删/改名"时 Reload 后
+            // 列表停在别人身上；画面必须跟着换，否则就是显示的图和列表项对不上，按 ←→ 会空白。
+            if (!after.empty() && after != before) {
+                ShowImage(CJPEGProvider::FORWARD);
+            } else {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
         case WM_CLOSE:
             cfgMaximized_ = IsZoomed(hwnd) ? 1 : 0;
             SaveConfig();
@@ -1114,26 +1199,40 @@ void CImageBrowserApp::Shutdown() {
 
 CAppModule _Module;
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     _Module.Init(nullptr, hInst);
     // 默认系统定时器精度 15.6ms，会把 17ms 的动画帧拖到 ~32ms；动画要准，开 1ms。
     timeBeginPeriod(1);
 
+    // 命令行解析必须走 CommandLineToArgvW。Explorer 把文件拖到 exe 上、或快捷方式的
+    // 「目标」里带参数时，含空格的路径并不保证带引号；旧代码按第一个空格截断，
+    // "…\ - lmiyamoto musashi pt04  Ai generated  Torrent\001_….jpg" 会变成
+    // "E:\Media\R18\[KALA" —— 路径不存在，CFileList 空的，窗口就只剩底色/棋盘。
     std::wstring startup;
-    if (lpCmdLine && *lpCmdLine) {
-        std::wstring raw(lpCmdLine);
-        if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
-            raw = raw.substr(1, raw.size() - 2);
+    {
+        int nArgs = 0;
+        LPWSTR* args = ::CommandLineToArgvW(::GetCommandLineW(), &nArgs);
+        if (args != nullptr) {
+            if (nArgs >= 2 && args[1] != nullptr && args[1][0] != L'\0') startup = args[1];
+            ::LocalFree(args);
         }
-        while (!raw.empty() && raw.front() == L' ') raw.erase(raw.begin());
-        if (!raw.empty() && raw.front() == L'"') {
-            size_t q = raw.find(L'"', 1);
-            if (q != std::wstring::npos) raw = raw.substr(1, q - 1);
-        } else {
-            size_t sp = raw.find(L' ');
-            if (sp != std::wstring::npos) raw = raw.substr(0, sp);
+        // 兜底：整条命令行当路径再试一次（路径没加引号、被空格切开时 argv[1] 只是第一段）
+        if (startup.empty() || ::GetFileAttributesW(startup.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            std::wstring raw(::GetCommandLineW());
+            size_t pos = 0;
+            if (!raw.empty() && raw[0] == L'"') {
+                size_t q = raw.find(L'"', 1);
+                pos = (q == std::wstring::npos) ? raw.size() : q + 1;
+            } else {
+                size_t sp = raw.find(L' ');
+                pos = (sp == std::wstring::npos) ? raw.size() : sp;
+            }
+            while (pos < raw.size() && raw[pos] == L' ') pos++;
+            std::wstring rest = raw.substr(pos);
+            while (!rest.empty() && (rest.front() == L' ' || rest.front() == L'"')) rest.erase(rest.begin());
+            while (!rest.empty() && (rest.back() == L' ' || rest.back() == L'"')) rest.pop_back();
+            if (!rest.empty() && ::GetFileAttributesW(rest.c_str()) != INVALID_FILE_ATTRIBUTES) startup = rest;
         }
-        startup = raw;
     }
 
     if (!g_app.Create(hInst, startup)) {

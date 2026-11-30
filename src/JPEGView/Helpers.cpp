@@ -787,6 +787,41 @@ EImageFormat GetImageFormat(LPCTSTR sFileName) {
 	return IF_Unknown;
 }
 
+// ImageBrowser: 绝对路径加 \\?\ 前缀（UNC 用 \\?\UNC\）。超过 MAX_PATH 的路径，
+// Win32 与 CRT（_tfopen / CreateFile / FindFirstFile）不认，必须带这个前缀。
+CString MakeExtendedPath(const CString& sPath) {
+	if (sPath.IsEmpty()) {
+		return sPath;
+	}
+	if (sPath.Left(4) == _T("\\\\?\\")) {
+		return sPath;
+	}
+	if (sPath.Left(4) == _T("\\\\.\\")) {
+		return sPath; // 设备路径，别乱加
+	}
+	if (sPath.GetLength() < 3) {
+		return sPath; // 相对路径或盘符都没有，加了没意义
+	}
+	bool bDrive = (sPath[1] == _T(':')) && ((sPath[0] >= _T('a') && sPath[0] <= _T('z')) || (sPath[0] >= _T('A') && sPath[0] <= _T('Z')));
+	if (bDrive) {
+		return CString(_T("\\\\?\\")) + sPath;
+	}
+	if (sPath.Left(2) == _T("\\\\")) {
+		return CString(_T("\\\\?\\UNC\\")) + sPath.Mid(2);
+	}
+	return sPath;
+}
+
+CString StripExtendedPath(const CString& sPath) {
+	if (sPath.Left(8) == _T("\\\\?\\UNC\\")) {
+		return CString(_T("\\\\")) + sPath.Mid(8);
+	}
+	if (sPath.Left(4) == _T("\\\\?\\")) {
+		return sPath.Mid(4);
+	}
+	return sPath;
+}
+
 // Returns the short form of the path (including the file name)
 CString GetShortFilePath(LPCTSTR sPath) {
 	TCHAR shortPath[MAX_PATH];

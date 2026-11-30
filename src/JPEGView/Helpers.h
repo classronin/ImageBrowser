@@ -231,6 +231,13 @@ namespace Helpers {
 	// Returns the short form of the path (including the short form of the file name)
 	CString GetShortFilePath(LPCTSTR sPath);
 
+	// ImageBrowser: 绝对路径加 \\?\ 扩展前缀，超过 MAX_PATH 的路径才能被 Win32 与 CRT 打开。
+	// 已经是扩展路径的原样返回；相对路径不加（加了不起作用）。
+	CString MakeExtendedPath(const CString& sPath);
+
+	// ImageBrowser: 把 \\?\ / \\?\UNC\ 前缀去掉，交给不认扩展路径的 API（如 SHFileOperation）
+	CString StripExtendedPath(const CString& sPath);
+
 	// Returns the short form of the path but the file name remains untouched
 	CString ReplacePathByShortForm(LPCTSTR sPath);
 

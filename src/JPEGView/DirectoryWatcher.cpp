@@ -76,12 +76,22 @@ void CDirectoryWatcher::SetCurrentFile(LPCTSTR fileName)
 
 void CDirectoryWatcher::SetCurrentDirectory(LPCTSTR directoryName)
 {
-	TCHAR fullName[MAX_PATH]{ 0 };
-	GetFullPathName(directoryName, MAX_PATH, (LPTSTR)fullName, NULL);
+	// ImageBrowser: 原来 TCHAR fullName[MAX_PATH] + GetFullPathName，超长目录会被截断成空串。
+	// 已经是 \\?\ 扩展路径的原样用（FileList 现在传的就是这种），否则按需要放大缓冲。
+	CString sDir(directoryName == NULL ? _T("") : directoryName);
+	if (!sDir.IsEmpty() && sDir.Left(4) != _T("\\\\?\\")) {
+		DWORD need = (DWORD)sDir.GetLength() + 16;
+		TCHAR* pBuf = new TCHAR[need];
+		DWORD n = ::GetFullPathName(directoryName, need, pBuf, NULL);
+		if (n > 0 && n < need) {
+			sDir = pBuf;
+		}
+		delete[] pBuf;
+	}
 
 	::EnterCriticalSection(&m_lock);
 
-	m_sCurrentDirectory = fullName;
+	m_sCurrentDirectory = sDir;
 
 	::LeaveCriticalSection(&m_lock);
 
